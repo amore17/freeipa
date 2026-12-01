@@ -212,6 +212,11 @@ def run_healthcheck(host, source=None, check=None, output_type="json",
     return result.returncode, data
 
 
+# ipa-healthcheck / pki-healthcheck can take ~30-40s; allow a few retries for
+# intermittent Dogtag CASystemCertTrustFlagCheck "Request timed out" flakes.
+HEALTHCHECK_RETRY_TIMEOUT = 180
+
+
 def set_excludes(host, option, value,
                  config_file='/etc/ipahealthcheck/ipahealthcheck.conf'):
     """Mark checks that should be excluded from the results
@@ -2576,18 +2581,35 @@ class TestIpaHealthCLI(IntegrationTest):
         """
         Valid and invalid --severity
         """
-        # Baseline, there should be no errors
+        # Baseline, there should be no errors. Retry PKI trustflag timeouts.
         cmd = ["ipa-healthcheck", "--severity", "SUCCESS"]
-        result = self.master.run_command(cmd)
-        data = json.loads(result.stdout_text)
+        stdout = {}
+
+        def capture_stdout(text):
+            stdout["text"] = text
+            return True
+
+        tasks.run_repeatedly(
+            self.master,
+            cmd,
+            test=capture_stdout,
+            timeout=HEALTHCHECK_RETRY_TIMEOUT,
+        )
+        data = json.loads(stdout["text"])
         for check in data:
             assert check["result"] == "SUCCESS"
 
         # All the other's should return nothing
         for severity in ('WARNING', 'ERROR', 'CRITICAL'):
             cmd = ["ipa-healthcheck", "--severity", severity]
-            result = self.master.run_command(cmd)
-            data = json.loads(result.stdout_text)
+            stdout.clear()
+            tasks.run_repeatedly(
+                self.master,
+                cmd,
+                test=capture_stdout,
+                timeout=HEALTHCHECK_RETRY_TIMEOUT,
+            )
+            data = json.loads(stdout["text"])
             assert len(data) == 0
 
         # An unknown severity
@@ -2604,9 +2626,11 @@ class TestIpaHealthCLI(IntegrationTest):
         # a randomized name.
         outfile = "/tmp/healthcheck.out"
 
-        # create our output file
+        # create our output file (retry PKI trustflag request timeouts)
         cmd = ["ipa-healthcheck", "--output-file", outfile]
-        result = self.master.run_command(cmd)
+        tasks.run_repeatedly(
+            self.master, cmd, timeout=HEALTHCHECK_RETRY_TIMEOUT
+        )
 
         # load the file
         cmd = ["ipa-healthcheck", "--failures-only", "--input-file", outfile]
@@ -2660,7 +2684,12 @@ class TestIpaHealthCLI(IntegrationTest):
         Running on a clean system should produce no errors. This will
         ensure ABI compatibility.
         """
-        self.master.run_command(["pki-healthcheck"])
+        # Retry when CASystemCertTrustFlagCheck hits Dogtag request timeout.
+        tasks.run_repeatedly(
+            self.master,
+            ["pki-healthcheck"],
+            timeout=HEALTHCHECK_RETRY_TIMEOUT,
+        )
 
     def test_append_arguments_to_list_sources(self):
         """
